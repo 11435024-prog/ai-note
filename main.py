@@ -1,4 +1,3 @@
-# 執行方式：python3 -m streamlit run main.py
 import base64
 import json
 import random
@@ -7,16 +6,20 @@ import pymupdf
 import requests
 import streamlit as st
 
-from story import CHAPTERS, ENDING, PROLOGUE, TITLE
+import story_detective
+import story_love
+
+# 要新增故事：多做一個 story_xxx.py，再加到這裡
+STORIES = {"甜寵戀愛": story_love, "偵探推理": story_detective}
 
 game = st.session_state        # 記住進度，因為每按一次按鈕程式就會從頭執行
 
 ANALYZE = """整理這份筆記，格式：{"subject": "科目", "summary": "三到五句摘要",
 "points": [{"text": "重點", "source": "筆記原句"}]}，points 列出五到十個。"""
 
-QUIZ = """根據這份筆記出 COUNT 題單選題，格式：{"questions": [{"question": "題目",
-"answer": "正確答案", "wrong": ["錯誤選項", "錯誤選項"], "explain": "解析",
-"source": "筆記原句"}]}。錯誤選項要看起來合理，但依照筆記一定是錯的。"""
+QUIZ = """根據這份筆記出 COUNT 題單選題，格式：{"subject": "課名", "questions": [
+{"question": "題目", "answer": "正確答案", "wrong": ["錯誤選項", "錯誤選項"],
+"explain": "解析", "source": "筆記原句"}]}。錯誤選項要看起來合理，但依照筆記一定是錯的。"""
 
 
 # ===== 1. 把 PDF 和問題傳給 Gemini =====
@@ -67,53 +70,107 @@ def analysis_page():
 
 # ===== 3. 劇情闖關 =====
 def say(text):
-    st.write(text.replace("{name}", game.hero))
+    """顯示劇情，並換上名字、科目和選擇影響的段落。"""
+    text = text.replace("{extra}", game.extra)
+    st.write(text.replace("{hero}", game.hero).replace("{subject}", game.subject))
+
+
+def next_button(label, chapter):
+    """按下按鈕後，前往指定的章節。"""
+    if st.button(label, type="primary"):
+        game.chapter = chapter
+        game.after = None
+        st.rerun()
+
+
+def start_page():
+    """選故事、輸入名字，請 AI 出題。"""
+    kind = st.selectbox("選擇故事類型", list(STORIES))
+    story = STORIES[kind]
+    st.subheader(story.TITLE)
+    hero = st.text_input("男主角的名字", story.HERO) if story.HERO else ""
+
+    if st.button("開始故事", type="primary"):
+        count = sum("options" not in c for c in story.CHAPTERS)    # 只有答題章需要題目
+        data = ask_ai(QUIZ.replace("COUNT", str(count)))
+        if len(data["questions"]) < count:
+            st.error("題目不夠，請再試一次或增加頁數。")
+            st.stop()
+        for q in data["questions"]:
+            q["options"] = [q["answer"]] + q["wrong"]
+            random.shuffle(q["options"])
+        game.kind = kind
+        game.hero = hero
+        game.subject = data["subject"]
+        game.quiz = data["questions"]
+        game.extra = ""        # 選擇章會影響的結局段落
+        game.chapter = -1      # -1 是序章，0 是第一章
+        game.after = None      # 作答後要顯示的結果
+        st.rerun()
 
 
 def story_page():
-    st.header(TITLE)
-
-    # 還沒開始：輸入名字，請 AI 出題
     if "quiz" not in game:
-        name = st.text_input("男主角的名字")
-        if st.button("開始故事") and name:
-            game.quiz = ask_ai(QUIZ.replace("COUNT", str(len(CHAPTERS))))["questions"]
-            for q in game.quiz:
-                q["options"] = [q["answer"]] + q["wrong"]
-                random.shuffle(q["options"])
-            game.hero = name
-            game.chapter = 0
-            game.before = PROLOGUE       # 顯示在這一章前面的劇情
-            st.rerun()
+        start_page()
         return
 
-    say(game.before)
+    story = STORIES[game.kind]
+    st.header(story.TITLE)
 
-    # 全部答完：結局
-    if game.chapter == len(CHAPTERS):
-        say(ENDING)
+    # 序章
+    if game.chapter == -1:
+        say(story.PROLOGUE)
+        next_button("開始", 0)
+        return
+
+    # 結局
+    if game.chapter == len(story.CHAPTERS):
+        say(story.ENDING)
         if st.button("重新開始"):
             del game.quiz
             st.rerun()
         return
 
-    # 目前這一章：劇情＋題目
-    chapter = CHAPTERS[game.chapter]
-    q = game.quiz[game.chapter]
+    chapter = story.CHAPTERS[game.chapter]
     st.subheader(chapter["title"])
+
+    # 剛作答完：成功就往下一章，失敗就再挑戰一次
+    if game.after:
+        say(game.after["result"])
+        if game.after["ok"]:
+            next_button("繼續", game.chapter + 1)
+        else:
+            if "explain" in game.after:
+                st.error(game.after["explain"])
+            next_button("再次挑戰", game.chapter)
+        return
+
     say(chapter["text"])
-    choice = st.radio(q["question"], q["options"], index=None)
-    if st.button("回答") and choice:
-        if choice == q["answer"]:
-            game.before = chapter["right"]
-            game.chapter += 1
+    say("**" + chapter["ask"] + "**")
+
+    if "options" in chapter:       # 選擇章：玩家決定劇情
+        for option in chapter["options"]:
+            if st.button(option["label"]):
+                game.after = option
+                game.extra = option.get("extra", game.extra)
+                st.rerun()
+    else:                          # 答題章：用 AI 出的題目
+        number = sum("options" not in c for c in story.CHAPTERS[:game.chapter])
+        q = game.quiz[number]
+        choice = st.radio(q["question"], q["options"], index=None)
+        if st.button("回答", type="primary") and choice:
+            ok = choice == q["answer"]
+            game.after = {
+                "ok": ok,
+                "result": chapter["right"] if ok else chapter["wrong"],
+                "explain": f"你的答案：{choice}\n\n正確答案：{q['answer']}\n\n"
+                           f"解析：{q['explain']}\n\n筆記原句：{q['source']}",
+            }
             st.rerun()
-        say(chapter["wrong"])
-        st.error("答錯了，再選一次！解析：" + q["explain"])
-        st.caption("筆記原句：" + q["source"])
 
 
 # ===== 4. 畫面 =====
+st.html("<style>html {font-size: 20px !important}</style>")    # 整個網頁的字體大小，原本是 16
 st.title("📚 智慧筆記助手")
 key = st.sidebar.text_input("Gemini 金鑰", type="password")
 model = st.sidebar.selectbox("AI 模型（太忙時換另一個）",
