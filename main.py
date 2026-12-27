@@ -14,20 +14,28 @@ STORIES = {"甜寵戀愛": story_love, "偵探推理": story_detective}
 
 game = st.session_state        # 記住進度，因為每按一次按鈕程式就會從頭執行
 
-ANALYZE = """整理這份筆記，格式：{"subject": "科目", "summary": "三到五句摘要",
-"points": [{"text": "重點", "source": "筆記原句"}]}，points 列出五到十個。"""
+ANALYZE = """把這份筆記整理成可以拿來複習的內容，格式：{"subject": "科目", "summary": "五到八句摘要",
+"points": [{"text": "重點", "source": "筆記原句"}]}。points 列出十到十五個，每個主題都要提到。
+每個重點用兩到三句完整的話說明，把筆記裡相關的原因、數字和結果寫進去，不要只照抄標題。
+相同的內容合併成一點，有列出項目時要列完整。"""
 
 QUIZ = """根據這份筆記出 COUNT 題單選題，格式：{"subject": "課名", "questions": [
 {"question": "題目", "answer": "正確答案", "wrong": ["錯誤選項", "錯誤選項"],
 "explain": "解析", "source": "筆記原句"}]}。錯誤選項要看起來合理，但依照筆記一定是錯的。"""
 
 
-# ===== 1. 把 PDF 和問題傳給 Gemini =====
+# ===== 1. 讀取檔案，連同問題傳給 Gemini =====
+def open_file():
+    """打開上傳的檔案，Word 和圖片會先轉成 PDF。"""
+    doc = pymupdf.open(stream=file.getvalue(), filetype=file.name.split(".")[-1].lower())
+    return doc if doc.is_pdf else pymupdf.open("pdf", doc.convert_to_pdf())
+
+
 def ask_ai(question):
-    rules = "用台灣繁體中文，只能使用筆記的內容，source 要逐字照抄筆記。只輸出 JSON。"
+    rules = "用台灣繁體中文，只能使用筆記的內容，source 要逐字照抄筆記。只輸出一個 JSON 物件。"
 
     # 只把選取的頁數放進新的 PDF，檔案變小，傳送和閱讀都比較快
-    doc = pymupdf.open(stream=file.getvalue(), filetype="pdf")
+    doc = open_file()
     if first > last or first > len(doc):
         st.error("頁數選錯了，請重新設定。")
         st.stop()
@@ -53,7 +61,13 @@ def ask_ai(question):
     if "error" in reply:
         st.error("AI 處理失敗：" + reply["error"]["message"])
         st.stop()
-    return json.loads(reply["candidates"][0]["content"]["parts"][-1]["text"])
+    data = json.loads(reply["candidates"][0]["content"]["parts"][-1]["text"])
+    if isinstance(data, list) and data:    # AI 有時會在外面多包一層 []，取出裡面的內容
+        data = data[0]
+    if "subject" not in data:
+        st.error("AI 回傳的格式不對，請再按一次。")
+        st.stop()
+    return data
 
 
 # ===== 2. 筆記分析 =====
@@ -170,18 +184,24 @@ def story_page():
 
 
 # ===== 4. 畫面 =====
-st.html("<style>html {font-size: 20px !important}</style>")    # 整個網頁的字體大小，原本是 16
+# 字體大小和行距：html 是整個網頁，stRadio 是題目選項，stButton 是按鈕
+st.html("""<style>
+html {font-size: 20px !important}
+.stMain .stRadio label p, .stMain .stButton p {font-size: 1.15rem; line-height: 1.7}
+.stMain .stRadio [role=radiogroup] {gap: 0.8rem}
+</style>""")
 st.title("📚 智慧筆記助手")
 key = st.sidebar.text_input("Gemini 金鑰", type="password")
 model = st.sidebar.selectbox("AI 模型（太忙時換另一個）",
-                             ["gemini-3.5-flash", "gemini-3.1-flash-lite"])
-file = st.sidebar.file_uploader("上傳 PDF 筆記", type=["pdf"])
+                             ["gemini-3.5-flash-lite", "gemini-3.8-flash"])
+file = st.sidebar.file_uploader("上傳筆記（PDF、Word、圖片）", type=["pdf", "docx", "jpg", "jpeg", "png"])
 first = st.sidebar.number_input("從第幾頁", min_value=1, value=1)
-last = st.sidebar.number_input("到第幾頁", min_value=1, value=5)
+pages = len(open_file()) if file else 1    # 總頁數
+last = st.sidebar.number_input(f"到第幾頁（共 {pages} 頁）", min_value=1, max_value=pages, value=pages)
 page = st.sidebar.radio("功能", ["筆記分析", "劇情闖關"])
 
 if not (key and file):
-    st.info("請先在左側貼上金鑰、上傳 PDF。")
+    st.info("請先在左側貼上金鑰、上傳筆記。")
 elif page == "筆記分析":
     analysis_page()
 else:
